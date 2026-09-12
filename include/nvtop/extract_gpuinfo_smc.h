@@ -23,10 +23,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "nvtop/extract_gpuinfo_smc_decode.h"
+
 // Minimal read-only AppleSMC (System Management Controller) access for Intel Macs.
 // Always returns false on Apple silicon, which has no AppleSMC service.
-
-uint32_t nvtop_smc_fourcc(const char *s);
 
 bool nvtop_smc_open(void); // Idempotent; true when the SMC connection is usable
 void nvtop_smc_close(void);

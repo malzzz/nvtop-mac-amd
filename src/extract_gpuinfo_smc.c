@@ -1,5 +1,4 @@
 /*
- * Copyright (C) 2026 Mallory
  *
  * This file is part of Nvtop.
  *
@@ -19,14 +18,16 @@
  */
 
 #include "nvtop/extract_gpuinfo_smc.h"
+#include "nvtop/extract_gpuinfo_smc_decode.h"
 
-#include <math.h>
-#include <string.h>
+#include <stddef.h>
 
 #include <IOKit/IOKitLib.h>
 
 // AppleSMC user client protocol, as used by many open-source monitoring tools
 // (smcFanControl, osx-cpu-temp, Stats, ...). Only reading is implemented here.
+// The structure layout is part of the kernel ABI; the offsets are asserted at
+// compile time because a layout mismatch would silently corrupt every call.
 
 typedef struct {
   uint8_t major, minor, build, reserved;
@@ -54,24 +55,21 @@ typedef struct {
   uint8_t bytes[32];
 } SMCKeyData_t;
 
+_Static_assert(sizeof(SMCKeyData_t) == 80, "SMCKeyData_t ABI size mismatch");
+_Static_assert(offsetof(SMCKeyData_t, vers) == 4, "SMCKeyData_t.vers offset mismatch");
+_Static_assert(offsetof(SMCKeyData_t, pLimitData) == 12, "SMCKeyData_t.pLimitData offset mismatch");
+_Static_assert(offsetof(SMCKeyData_t, keyInfo) == 28, "SMCKeyData_t.keyInfo offset mismatch");
+_Static_assert(offsetof(SMCKeyData_t, result) == 40, "SMCKeyData_t.result offset mismatch");
+_Static_assert(offsetof(SMCKeyData_t, data8) == 42, "SMCKeyData_t.data8 offset mismatch");
+_Static_assert(offsetof(SMCKeyData_t, data32) == 44, "SMCKeyData_t.data32 offset mismatch");
+_Static_assert(offsetof(SMCKeyData_t, bytes) == 48, "SMCKeyData_t.bytes offset mismatch");
+
 #define SMC_CALL_INDEX 2
 #define SMC_CMD_READ_BYTES 5
 #define SMC_CMD_READ_KEYINFO 9
 
-#define SMC_TYPE_SP78 nvtop_smc_fourcc("sp78")
-#define SMC_TYPE_FPE2 nvtop_smc_fourcc("fpe2")
-#define SMC_TYPE_FLT nvtop_smc_fourcc("flt ")
-#define SMC_TYPE_UI8 nvtop_smc_fourcc("ui8 ")
-#define SMC_TYPE_UI16 nvtop_smc_fourcc("ui16")
-#define SMC_TYPE_UI32 nvtop_smc_fourcc("ui32")
-
 static io_connect_t smc_connection;
 static bool smc_open_attempted;
-
-uint32_t nvtop_smc_fourcc(const char *s) {
-  return ((uint32_t)(uint8_t)s[0] << 24) | ((uint32_t)(uint8_t)s[1] << 16) | ((uint32_t)(uint8_t)s[2] << 8) |
-         (uint32_t)(uint8_t)s[3];
-}
 
 static kern_return_t smc_call(const SMCKeyData_t *in, SMCKeyData_t *out) {
   size_t out_size = sizeof(SMCKeyData_t);
@@ -106,8 +104,6 @@ void nvtop_smc_close(void) {
 }
 
 // Reads an SMC key and converts the usual numeric encodings to a double.
-// SMC fixed-point types (sp78 and relatives) are big-endian, while the "flt "
-// IEEE-754 type is stored little-endian (verified against powermetrics output).
 static bool smc_read_number(uint32_t key, double *value) {
   SMCKeyData_t in = {0}, out = {0};
   in.key = key;
@@ -125,42 +121,7 @@ static bool smc_read_number(uint32_t key, double *value) {
   if (smc_call(&in, &out) != kIOReturnSuccess || out.result != 0) {
     return false;
   }
-
-  const uint8_t *bytes = out.bytes;
-  if (data_type == SMC_TYPE_SP78 && data_size >= 2) {
-    *value = (double)(int16_t)((bytes[0] << 8) | bytes[1]) / 256.0;
-  } else if (data_type == SMC_TYPE_FPE2 && data_size >= 2) {
-    const uint16_t half = (bytes[0] << 8) | bytes[1];
-    const int exponent = (half >> 10) & 0x1f;
-    const int significand = half & 0x3ff;
-    double decoded;
-    if (exponent == 0) {
-      decoded = ldexp((double)significand, -24);
-    } else if (exponent == 31) {
-      return false; // inf/nan are never valid sensor readings
-    } else {
-      decoded = ldexp((double)(significand | 0x400), exponent - 25);
-    }
-    *value = (half & 0x8000) ? -decoded : decoded;
-  } else if (data_type == SMC_TYPE_FLT && data_size >= 4) {
-    const uint32_t raw = ((uint32_t)bytes[3] << 24) | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[1] << 8) | bytes[0];
-    float as_float;
-    memcpy(&as_float, &raw, sizeof(as_float));
-    if (!isfinite(as_float)) {
-      return false;
-    }
-    *value = as_float;
-  } else if (data_type == SMC_TYPE_UI8 && data_size >= 1) {
-    *value = bytes[0];
-  } else if (data_type == SMC_TYPE_UI16 && data_size >= 2) {
-    *value = (double)((bytes[0] << 8) | bytes[1]);
-  } else if (data_type == SMC_TYPE_UI32 && data_size >= 4) {
-    *value =
-        (double)(((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) | ((uint32_t)bytes[2] << 8) | bytes[3]);
-  } else {
-    return false;
-  }
-  return true;
+  return nvtop_smc_decode_value(data_type, out.bytes, data_size, value);
 }
 
 bool nvtop_smc_read_temperature(const char *key, double *celsius) {

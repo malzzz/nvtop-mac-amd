@@ -118,6 +118,8 @@ endif()
 if(APPLE_SUPPORT)
   target_sources(nvtop PRIVATE extract_gpuinfo_apple.m)
   target_sources(nvtop PRIVATE extract_gpuinfo_smc.c)
+  target_sources(nvtop PRIVATE extract_gpuinfo_smc_decode.c)
+  target_compile_definitions(nvtop PRIVATE NVTOP_APPLE_SMC)
   target_link_libraries(nvtop PRIVATE
     "-framework Metal"
     "-framework AppKit"
