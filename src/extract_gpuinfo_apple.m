@@ -21,12 +21,14 @@
 #include "nvtop/common.h"
 #include "nvtop/device_discovery.h"
 #include "nvtop/extract_gpuinfo_common.h"
+#include "nvtop/extract_gpuinfo_smc.h"
 #include "nvtop/time.h"
 
 #include <assert.h>
 #include <Metal/Metal.h>
 #include <IOKit/IOKitLib.h>
 #include <QuartzCore/QuartzCore.h>
+#include <sys/sysctl.h>
 #include <uthash.h>
 
 // Cumulative GPU time (in nanoseconds) attributed to a process, kept between two
@@ -46,6 +48,8 @@ struct gpu_info_apple {
   id<MTLDevice> device;
   io_service_t gpu_service;
   bool disambiguate_name; // True when several Metal devices report the same name
+  const char *smc_temp_key;  // SMC key reporting this die's temperature, or NULL
+  const char *smc_power_key; // SMC key reporting this device's power draw, or NULL
   struct apple_process_gpu_time *process_times;
 };
 
@@ -92,6 +96,7 @@ static void gpuinfo_apple_shutdown(void) {
     }
   }
 
+  nvtop_smc_close();
   free(gpu_infos);
   gpu_infos = NULL;
   apple_gpu_count = 0;
@@ -100,6 +105,54 @@ static void gpuinfo_apple_shutdown(void) {
 static const char *gpuinfo_apple_last_error_string(void) {
   return "An unanticipated error occurred while accessing Apple "
          "information\n";
+}
+
+// Assigns the SMC keys that report this device's temperature and power draw.
+// AMD's IOAccelerator statistics expose the keys but leave them at zero on the
+// Mac Pro MPX modules, so the chassis SMC is the only telemetry source there.
+// SMC key layouts are per Mac model; only layouts verified by per-die load tests
+// are mapped. Anything unmapped simply leaves the metric unreported.
+static void gpuinfo_apple_assign_smc_keys(struct gpu_info_apple *gpu_info) {
+  if ([gpu_info->device hasUnifiedMemory] || !nvtop_smc_open()) {
+    return;
+  }
+
+  char model[64] = {0};
+  size_t model_size = sizeof(model) - 1;
+  sysctlbyname("hw.model", model, &model_size, NULL, 0);
+
+  const NSUInteger slot = [gpu_info->device locationNumber];
+  const uint32_t peer = [gpu_info->device peerIndex];
+
+  if (strcmp(model, "MacPro7,1") == 0) {
+    // MacPro7,1 with MPX modules, mapped by per-die load tests: the slot 1 module's
+    // dies report to TG3d (peer 0) and TG0d (peer 1). The slot 3 module's die
+    // temperatures are not exposed through any SMC key (verified by diffing the full
+    // key table against per-die burns). Power is measured per MPX module (PDG0 = slot 1,
+    // PDG2 = slot 3), not per die; the module's rail is attributed to its first die so
+    // that summing the per-device readings yields the correct total.
+    if (slot == 3) {
+      if (peer == 0) {
+        gpu_info->smc_power_key = "PDG2";
+      }
+    } else if (slot == 1) {
+      gpu_info->smc_temp_key = peer == 0 ? "TG3d" : "TG0d";
+      if (peer == 0) {
+        gpu_info->smc_power_key = "PDG0";
+      }
+    }
+  } else {
+    // Intel Macs with a single discrete GPU expose one die temperature ("GPU die").
+    if (nvtop_smc_has_key("TG0d")) {
+      gpu_info->smc_temp_key = "TG0d";
+    } else if (nvtop_smc_has_key("TG0D")) {
+      gpu_info->smc_temp_key = "TG0D";
+    }
+    // iMacs report discrete GPU power through the PCGT key (Watts).
+    if (nvtop_smc_has_key("PCGT")) {
+      gpu_info->smc_power_key = "PCGT";
+    }
+  }
 }
 
 // Order devices deterministically: by slot, then by die within the slot, then by registry id.
@@ -189,6 +242,8 @@ static void gpuinfo_apple_populate_static_info(struct gpu_info *_gpu_info) {
     strncpy(static_info->device_name, name, sizeof(static_info->device_name));
   }
   SET_VALID(gpuinfo_device_name_valid, static_info->valid);
+
+  gpuinfo_apple_assign_smc_keys(gpu_info);
 
   static_info->integrated_graphics = [gpu_info->device location] == MTLDeviceLocationBuiltIn;
   static_info->encode_decode_shared = true;
@@ -289,6 +344,27 @@ static void gpuinfo_apple_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   }
 
   CFRelease(props);
+
+  // Chassis SMC telemetry (Intel Macs): covers what the driver leaves at zero.
+  if (!GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_temp) && gpu_info->smc_temp_key) {
+    double celsius;
+    if (nvtop_smc_read_temperature(gpu_info->smc_temp_key, &celsius)) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, gpu_temp, (unsigned)(celsius + 0.5));
+    }
+  }
+  if (!GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, power_draw) && gpu_info->smc_power_key) {
+    double watts;
+    if (nvtop_smc_read_power(gpu_info->smc_power_key, &watts)) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, power_draw, (unsigned)(watts * 1000.));
+    }
+  }
+  // MPX modules have no fans of their own; the Mac Pro's chassis fans are their cooling.
+  if ([gpu_info->device location] == MTLDeviceLocationSlot) {
+    double rpm;
+    if (nvtop_smc_read_fan_rpm("F0Ac", &rpm)) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, fan_rpm, (unsigned)(rpm + 0.5));
+    }
+  }
 
   if (GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, used_memory) && GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, total_memory) &&
       dynamic_info->used_memory <= dynamic_info->total_memory) {
