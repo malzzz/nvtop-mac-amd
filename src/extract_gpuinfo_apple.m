@@ -27,11 +27,26 @@
 #include <Metal/Metal.h>
 #include <IOKit/IOKitLib.h>
 #include <QuartzCore/QuartzCore.h>
+#include <uthash.h>
+
+// Cumulative GPU time (in nanoseconds) attributed to a process, kept between two
+// process refreshes so that per-process utilization can be derived from the delta.
+struct apple_process_gpu_time {
+  pid_t pid;
+  uint64_t previous_sample_ns; // Sum of the process' accumulatedGPUTime at the previous refresh
+  uint64_t current_sample_ns;  // Sum being built during the current refresh
+  nvtop_time previous_tstamp;  // Time at which previous_sample_ns was captured
+  bool has_baseline;           // False until the process has been seen at two refreshes
+  bool seen_this_refresh;
+  UT_hash_handle hh;
+};
 
 struct gpu_info_apple {
   struct gpu_info base;
   id<MTLDevice> device;
   io_service_t gpu_service;
+  bool disambiguate_name; // True when several Metal devices report the same name
+  struct apple_process_gpu_time *process_times;
 };
 
 static bool gpuinfo_apple_init(void);
@@ -69,6 +84,12 @@ static void gpuinfo_apple_shutdown(void) {
     struct gpu_info_apple *gpu_info = &gpu_infos[i];
     [gpu_info->device release];
     IOObjectRelease(gpu_info->gpu_service);
+
+    struct apple_process_gpu_time *entry, *tmp;
+    HASH_ITER(hh, gpu_info->process_times, entry, tmp) {
+      HASH_DEL(gpu_info->process_times, entry);
+      free(entry);
+    }
   }
 
   free(gpu_infos);
@@ -79,6 +100,27 @@ static void gpuinfo_apple_shutdown(void) {
 static const char *gpuinfo_apple_last_error_string(void) {
   return "An unanticipated error occurred while accessing Apple "
          "information\n";
+}
+
+// Order devices deterministically: by slot, then by die within the slot, then by registry id.
+// Metal's own enumeration order is arbitrary, which matters on multi-die machines (e.g. Mac Pro
+// with two dual-die Vega II Duo modules).
+static int gpuinfo_apple_compare_devices(const void *a, const void *b) {
+  const struct gpu_info_apple *gpu_a = a;
+  const struct gpu_info_apple *gpu_b = b;
+  const NSUInteger slot_a = [gpu_a->device locationNumber];
+  const NSUInteger slot_b = [gpu_b->device locationNumber];
+  if (slot_a != slot_b)
+    return slot_a < slot_b ? -1 : 1;
+  const uint32_t peer_a = [gpu_a->device peerIndex];
+  const uint32_t peer_b = [gpu_b->device peerIndex];
+  if (peer_a != peer_b)
+    return peer_a < peer_b ? -1 : 1;
+  const uint64_t id_a = [gpu_a->device registryID];
+  const uint64_t id_b = [gpu_b->device registryID];
+  if (id_a != id_b)
+    return id_a < id_b ? -1 : 1;
+  return 0;
 }
 
 static bool gpuinfo_apple_get_device_handles(struct list_head *devices, unsigned *count) {
@@ -92,13 +134,29 @@ static bool gpuinfo_apple_get_device_handles(struct list_head *devices, unsigned
     const io_service_t gpu_service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(registry_id));
     assert(MACH_PORT_VALID(gpu_service));
 
-    gpu_infos[apple_gpu_count].base.vendor = &gpu_vendor_apple;
-    gpu_infos[apple_gpu_count].device = dev;
+    gpu_infos[i].base.vendor = &gpu_vendor_apple;
+    gpu_infos[i].device = dev;
     gpu_infos[i].gpu_service = gpu_service;
-    list_add_tail(&gpu_infos[apple_gpu_count].base.list, devices);
-    ++apple_gpu_count;
   }
 
+  // Flag devices whose name is reported by more than one Metal device so that a
+  // distinguishing suffix can be appended to it (all dies of a multi-die GPU share
+  // the same name, e.g. four "AMD Radeon Pro Vega II Duo").
+  for (unsigned i = 0; i < mtl_count; ++i) {
+    for (unsigned j = i + 1; j < mtl_count; ++j) {
+      if ([gpu_infos[i].device.name isEqualToString:gpu_infos[j].device.name]) {
+        gpu_infos[i].disambiguate_name = true;
+        gpu_infos[j].disambiguate_name = true;
+      }
+    }
+  }
+
+  qsort(gpu_infos, mtl_count, sizeof(*gpu_infos), gpuinfo_apple_compare_devices);
+
+  for (unsigned i = 0; i < mtl_count; ++i) {
+    list_add_tail(&gpu_infos[i].base.list, devices);
+  }
+  apple_gpu_count = mtl_count;
   *count = apple_gpu_count;
 
   [mtl_devices release];
@@ -111,12 +169,45 @@ static void gpuinfo_apple_populate_static_info(struct gpu_info *_gpu_info) {
   RESET_ALL(static_info->valid);
 
   const char *name = [[gpu_info->device name] UTF8String];
-  strncpy(static_info->device_name, name, sizeof(static_info->device_name));
+  if (gpu_info->disambiguate_name) {
+    // Append enough location information to tell identical devices apart. On a Mac Pro,
+    // this matches system_profiler's naming, e.g. "AMD Radeon Pro Vega II Duo (Slot 1, GPU 2)".
+    id<MTLDevice> device = gpu_info->device;
+    if ([device location] == MTLDeviceLocationSlot && [device peerCount] > 1) {
+      snprintf(static_info->device_name, sizeof(static_info->device_name), "%s (Slot %lu, GPU %u)", name,
+               (unsigned long)[device locationNumber], [device peerIndex] + 1);
+    } else if ([device location] == MTLDeviceLocationSlot) {
+      snprintf(static_info->device_name, sizeof(static_info->device_name), "%s (Slot %lu)", name,
+               (unsigned long)[device locationNumber]);
+    } else if ([device peerCount] > 1) {
+      snprintf(static_info->device_name, sizeof(static_info->device_name), "%s (GPU %u)", name, [device peerIndex] + 1);
+    } else {
+      snprintf(static_info->device_name, sizeof(static_info->device_name), "%s (#%llx)", name,
+               (unsigned long long)[device registryID]);
+    }
+  } else {
+    strncpy(static_info->device_name, name, sizeof(static_info->device_name));
+  }
   SET_VALID(gpuinfo_device_name_valid, static_info->valid);
 
   static_info->integrated_graphics = [gpu_info->device location] == MTLDeviceLocationBuiltIn;
   static_info->encode_decode_shared = true;
 }
+
+// Set a dynamic info field from a PerformanceStatistics number, but only when the driver
+// reports a non-zero value: several AMD drivers expose these keys yet leave them stuck at
+// zero (observed on Mac Pro Vega II modules for temperature, power and clocks), in which
+// case the metric is better left unreported.
+#define SET_DYNAMIC_FROM_STAT_IF_NONZERO(dynamic_info, field, stats_dict, key)                                             \
+  do {                                                                                                                     \
+    id stat_value_ = [(stats_dict)objectForKey:(key)];                                                                     \
+    if (stat_value_ != nil) {                                                                                              \
+      const uint64_t stat_uint_ = [stat_value_ unsignedLongLongValue];                                                     \
+      if (stat_uint_ > 0) {                                                                                                \
+        SET_GPUINFO_DYNAMIC((dynamic_info), field, stat_uint_);                                                            \
+      }                                                                                                                    \
+    }                                                                                                                      \
+  } while (0)
 
 static void gpuinfo_apple_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   struct gpu_info_apple *gpu_info = container_of(_gpu_info, struct gpu_info_apple, base);
@@ -130,10 +221,15 @@ static void gpuinfo_apple_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   NSDictionary *props = (__bridge NSDictionary*) cf_props;
   NSDictionary *performance_statistics = [props objectForKey:@"PerformanceStatistics"];
   if (!performance_statistics) {
+    CFRelease(props);
     return;
   }
 
   id device_utilization_info = [performance_statistics objectForKey:@"Device Utilization %"];
+  if (device_utilization_info == nil) {
+    // Some drivers (e.g. AMD's) additionally expose this differently-named idle metric.
+    device_utilization_info = [performance_statistics objectForKey:@"GPU Activity(%)"];
+  }
   if (device_utilization_info != nil) {
     const uint64_t gpu_util_rate = [device_utilization_info integerValue];
     SET_GPUINFO_DYNAMIC(dynamic_info, gpu_util_rate, gpu_util_rate);
@@ -156,17 +252,46 @@ static void gpuinfo_apple_refresh_dynamic_info(struct gpu_info *_gpu_info) {
       SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, info.max_mem);
     }
   } else {
-    // TODO: Figure out how to get used memory for this case.
+    // Discrete GPU with dedicated VRAM. AMD's IOAccelerator statistics report the video
+    // memory currently in use; the key name has varied between drivers, so try the known
+    // variants. Memory that the driver keeps around for reuse ("orphanedReusableVidMemoryBytes")
+    // is deliberately not counted as used: it is reclaimable, hence available.
+    id vram_used_info = [performance_statistics objectForKey:@"vramUsedBytes"];
+    if (vram_used_info == nil) {
+      vram_used_info = [performance_statistics objectForKey:@"inUseVidMemoryBytes"];
+    }
+    if (vram_used_info != nil) {
+      const uint64_t mem_used = [vram_used_info unsignedLongLongValue];
+      SET_GPUINFO_DYNAMIC(dynamic_info, used_memory, mem_used);
+    }
 
-    // It does not really seem to be possible to get the amount of memory of a particular GPU.
-    // In this case, just get the recommended working set size. This is what MoltenVK also does.
-    const uint64_t mem_total = [gpu_info->device recommendedMaxWorkingSetSize];
+    // The recommended working set size of a discrete GPU is its dedicated VRAM size (this is
+    // what MoltenVK also reports). Make sure it never undershoots the reported used memory so
+    // that the free memory computation below cannot underflow.
+    uint64_t mem_total = [gpu_info->device recommendedMaxWorkingSetSize];
+    if (GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, used_memory) && mem_total < dynamic_info->used_memory) {
+      mem_total = dynamic_info->used_memory;
+    }
     SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, mem_total);
+  }
+
+  // Discrete-class telemetry. Exposed by some drivers; stuck at zero on others, in which
+  // case these stay unreported (see the macro comment above).
+  SET_DYNAMIC_FROM_STAT_IF_NONZERO(dynamic_info, gpu_temp, performance_statistics, @"Temperature(C)");
+  SET_DYNAMIC_FROM_STAT_IF_NONZERO(dynamic_info, gpu_clock_speed, performance_statistics, @"Core Clock(MHz)");
+  SET_DYNAMIC_FROM_STAT_IF_NONZERO(dynamic_info, mem_clock_speed, performance_statistics, @"Memory Clock(MHz)");
+  id power_info = [performance_statistics objectForKey:@"Total Power(W)"];
+  if (power_info != nil) {
+    const uint64_t power_milliwatt = [power_info unsignedLongLongValue] * 1000;
+    if (power_milliwatt > 0) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, power_draw, power_milliwatt);
+    }
   }
 
   CFRelease(props);
 
-  if (GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, used_memory) && GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, total_memory)) {
+  if (GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, used_memory) && GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, total_memory) &&
+      dynamic_info->used_memory <= dynamic_info->total_memory) {
     SET_GPUINFO_DYNAMIC(dynamic_info, free_memory, dynamic_info->total_memory - dynamic_info->used_memory);
     SET_GPUINFO_DYNAMIC(dynamic_info, mem_util_rate,
                         (dynamic_info->total_memory - dynamic_info->free_memory) * 100 / dynamic_info->total_memory);
@@ -174,51 +299,95 @@ static void gpuinfo_apple_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   }
 }
 
-static bool gpuinfo_apple_get_process_info(struct gpu_process* process, io_object_t user_client) {
-  RESET_ALL(process->valid);
-  process->type = gpu_process_graphical_compute;
-
+// Extract the pid and cumulative GPU time (if any) out of an IORegistry node living
+// underneath a GPU's accelerator service. Returns false when the node is not a user
+// client created by a process.
+static bool gpuinfo_apple_get_process_info(io_object_t user_client, pid_t *pid, uint64_t *gpu_time_ns) {
   CFMutableDictionaryRef cf_props;
   if (IORegistryEntryCreateCFProperties(user_client, &cf_props, kCFAllocatorDefault, kNilOptions) != kIOReturnSuccess) {
     return false;
   }
-  NSDictionary* user_client_info = (__bridge NSDictionary*) cf_props;
+  NSDictionary *user_client_info = (__bridge NSDictionary *)cf_props;
 
+  bool success = false;
   id client_creator_info = [user_client_info objectForKey:@"IOUserClientCreator"];
-  if (client_creator_info == nil) {
-    return false;
+  if ([client_creator_info isKindOfClass:[NSString class]]) {
+    const char *client_creator = [client_creator_info UTF8String];
+    // Client creator is in form: pid <pid>, <name>
+    if (sscanf(client_creator, "pid %d,", pid) == 1) {
+      success = true;
+    }
   }
 
-  const char* client_creator = [client_creator_info UTF8String];
-  // Client creator is in form: pid <pid>, <name>
-  if (sscanf(client_creator, "pid %u,", &process->pid) < 1) {
-    return false;
+  if (success) {
+    // AMD user clients (command queues, 2D contexts, ...) expose the cumulative GPU time
+    // spent by the client in nanoseconds. Not all user clients carry it (and AGX ones
+    // don't), in which case the process simply gets no time attributed from this node.
+    id gpu_time_info = [user_client_info objectForKey:@"accumulatedGPUTime"];
+    if (gpu_time_info != nil) {
+      *gpu_time_ns = [gpu_time_info unsignedLongLongValue];
+    }
   }
 
   CFRelease(cf_props);
-
-  return true;
+  return success;
 }
 
 static void gpuinfo_apple_get_running_processes(struct gpu_info *_gpu_info) {
   struct gpu_info_apple *gpu_info = container_of(_gpu_info, struct gpu_info_apple, base);
   _gpu_info->processes_count = 0;
 
-  // We can find out which processes are running on a particular GPU using the IO Registry. The
-  // IOService associated to the MTLDevice has "AGXDeviceUserClient" child nodes, which hold some
-  // basic information about processes that are running on the GPU.
+  // We can find out which processes are running on a particular GPU using the IO Registry.
+  // The IOService associated to the MTLDevice has user client child nodes ("AGXDeviceUserClient"
+  // on Apple silicon, "AMDRadeon*AMDAccel*" nodes on discrete AMD GPUs) whose
+  // "IOUserClientCreator" property identifies the process that created them. Some of these
+  // nodes additionally expose an "accumulatedGPUTime" counter (in nanoseconds); summing it
+  // per process and comparing it between two refreshes yields per-process GPU utilization.
+
+  nvtop_time current_time;
+  nvtop_get_current_time(&current_time);
+
+  // Reset the per-process accumulation for this refresh.
+  struct apple_process_gpu_time *entry, *tmp;
+  HASH_ITER(hh, gpu_info->process_times, entry, tmp) {
+    entry->seen_this_refresh = false;
+    entry->current_sample_ns = 0;
+  }
 
   io_iterator_t iterator;
   if (IORegistryEntryGetChildIterator(gpu_info->gpu_service, kIOServicePlane, &iterator) != kIOReturnSuccess) {
     return;
   }
 
-  unsigned int count = 0;
   for (io_object_t child = IOIteratorNext(iterator); child; child = IOIteratorNext(iterator)) {
-    io_name_t class_name;
-    if (IOObjectGetClass(child, class_name) != kIOReturnSuccess) {
+    pid_t pid;
+    uint64_t gpu_time_ns = 0;
+    const bool is_process_client = gpuinfo_apple_get_process_info(child, &pid, &gpu_time_ns);
+    IOObjectRelease(child);
+    if (!is_process_client) {
       continue;
-    } else if (strncmp(class_name, "AGXDeviceUserClient", sizeof(class_name)) != 0) {
+    }
+
+    HASH_FIND_INT(gpu_info->process_times, &pid, entry);
+    if (!entry) {
+      entry = calloc(1, sizeof(*entry));
+      if (!entry) {
+        perror("Could not allocate memory: ");
+        exit(EXIT_FAILURE);
+      }
+      entry->pid = pid;
+      HASH_ADD_INT(gpu_info->process_times, pid, entry);
+    }
+    entry->seen_this_refresh = true;
+    entry->current_sample_ns += gpu_time_ns;
+  }
+  IOObjectRelease(iterator);
+
+  unsigned int count = 0;
+  HASH_ITER(hh, gpu_info->process_times, entry, tmp) {
+    if (!entry->seen_this_refresh) {
+      HASH_DEL(gpu_info->process_times, entry);
+      free(entry);
       continue;
     }
 
@@ -231,11 +400,33 @@ static void gpuinfo_apple_get_running_processes(struct gpu_info *_gpu_info) {
       }
     }
 
-    if (gpuinfo_apple_get_process_info(&_gpu_info->processes[count], child)) {
-      ++count;
+    struct gpu_process *process = &_gpu_info->processes[count++];
+    RESET_ALL(process->valid);
+    process->type = gpu_process_graphical_compute;
+    process->pid = entry->pid;
+    SET_GPUINFO_PROCESS(process, gfx_engine_used, entry->current_sample_ns);
+
+    if (entry->has_baseline) {
+      const uint64_t time_elapsed = nvtop_difftime_u64(entry->previous_tstamp, current_time);
+      // The accumulatedGPUTime counter can advance slightly faster than wall clock under
+      // full load (observed up to ~1.1x on AMD), so unlike DRM fdinfo time it must not be
+      // required to fit between two wall timestamps; the result is simply clamped to 100%.
+      // A decreasing sum means the process' queues were destroyed and recreated since the
+      // previous refresh, in which case the delta is unknowable and this sample is skipped.
+      if (time_elapsed > 0 && entry->current_sample_ns >= entry->previous_sample_ns) {
+        unsigned gpu_usage =
+            busy_usage_from_time_usage_round(entry->current_sample_ns, entry->previous_sample_ns, time_elapsed);
+        if (gpu_usage > 100) {
+          gpu_usage = 100;
+        }
+        SET_GPUINFO_PROCESS(process, gpu_usage, gpu_usage);
+        SET_GPUINFO_PROCESS(process, sample_delta, time_elapsed);
+      }
     }
 
-    IOObjectRelease(child);
+    entry->previous_sample_ns = entry->current_sample_ns;
+    entry->previous_tstamp = current_time;
+    entry->has_baseline = true;
   }
 
   _gpu_info->processes_count = count;
